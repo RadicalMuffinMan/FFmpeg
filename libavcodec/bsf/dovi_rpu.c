@@ -40,6 +40,7 @@ typedef struct DoviRpuContext {
 
     int strip;
     int compression;
+    int single_layer;
 } DoviRpuContext;
 
 static int update_rpu(AVBSFContext *bsf, const AVPacket *pkt, int flags,
@@ -66,6 +67,14 @@ static int update_rpu(AVBSFContext *bsf, const AVPacket *pkt, int flags,
         return ret;
     }
 
+    if (s->single_layer) {
+        /* The mapping stays, and the enhancement layer's residual goes. */
+        AVDOVIRpuDataHeader *hdr = av_dovi_get_header(metadata);
+        av_dovi_get_mapping(metadata)->nlq_method_idc = AV_DOVI_NLQ_NONE;
+        hdr->el_spatial_resampling_filter_flag = 0;
+        hdr->disable_residual_flag = 1;
+    }
+
     if (pkt && !(pkt->flags & AV_PKT_FLAG_KEY))
         flags |= FF_DOVI_COMPRESS_RPU;
     ret = ff_dovi_rpu_generate(&s->enc, metadata, flags, out_rpu, out_size);
@@ -80,9 +89,15 @@ static int dovi_rpu_update_fragment_hevc(AVBSFContext *bsf, AVPacket *pkt,
                                          CodedBitstreamFragment *au)
 {
     DoviRpuContext *s = bsf->priv_data;
-    CodedBitstreamUnit *nal = au->nb_units ? &au->units[au->nb_units - 1] : NULL;
+    CodedBitstreamUnit *nal;
     uint8_t *rpu = NULL;
     int rpu_size, ret;
+
+    for (int i = au->nb_units - 1; s->single_layer && i >= 0; i--) {
+        if (au->units[i].type == HEVC_NAL_UNSPEC63)
+            ff_cbs_delete_unit(au, i);
+    }
+    nal = au->nb_units ? &au->units[au->nb_units - 1] : NULL;
 
     // HEVC_NAL_UNSPEC62 is Dolby Vision RPU and HEVC_NAL_UNSPEC63 is Dolby Vision EL
     if (!nal || (nal->type != HEVC_NAL_UNSPEC62 && nal->type != HEVC_NAL_UNSPEC63))
@@ -97,6 +112,12 @@ static int dovi_rpu_update_fragment_hevc(AVBSFContext *bsf, AVPacket *pkt,
         return 0;
 
     ret = update_rpu(bsf, pkt, 0, nal->data + 2, nal->data_size - 2, &rpu, &rpu_size);
+    if (ret < 0 && s->single_layer) {
+        /* A profile 7 RPU left as it was wouldn't suit profile 8.1. */
+        av_log(bsf, AV_LOG_WARNING, "Dropping an RPU that couldn't be converted\n");
+        ff_cbs_delete_unit(au, au->nb_units - 1);
+        return 0;
+    }
     if (ret < 0)
         return ret;
     if (!rpu || rpu_size <= 0)
@@ -223,15 +244,23 @@ static int dovi_rpu_init(AVBSFContext *bsf)
             s->dec.cfg = *cfg;
 
             /* Update configuration record before setting to enc ctx */
+            s->single_layer &= cfg->dv_profile == 7;
+            if (s->single_layer) {
+                /* Profile 7's base layer is HDR10, as profile 8.1's is. */
+                cfg->dv_profile = 8;
+                cfg->dv_bl_signal_compatibility_id = 1;
+                cfg->el_present_flag = 0;
+            }
             cfg->dv_md_compression = s->compression;
-            if (s->compression && s->dec.cfg.dv_profile < 8) {
+            if (s->compression && cfg->dv_profile < 8) {
                 av_log(bsf, AV_LOG_ERROR, "Invalid compression level %d for "
-                       "Dolby Vision profile %d.\n", s->compression, s->dec.cfg.dv_profile);
+                       "Dolby Vision profile %d.\n", s->compression, cfg->dv_profile);
                 return AVERROR(EINVAL);
             }
 
             s->enc.cfg = *cfg;
         } else {
+            s->single_layer = 0;
             av_log(bsf, AV_LOG_WARNING, "No Dolby Vision configuration record "
                    "found? Generating one, but results may be invalid.\n");
             ret = ff_dovi_configure_from_codedpar(&s->enc, bsf->par_out, NULL, s->compression,
@@ -270,6 +299,7 @@ static const AVOption dovi_rpu_options[] = {
         { "none",       "Don't compress metadata",      0, AV_OPT_TYPE_CONST, {.i64 = 0},                            .flags = FLAGS, .unit = "compression" },
         { "limited",    "Limited metadata compression", 0, AV_OPT_TYPE_CONST, {.i64 = AV_DOVI_COMPRESSION_LIMITED},  .flags = FLAGS, .unit = "compression" },
         { "extended",   "Extended metadata compression",0, AV_OPT_TYPE_CONST, {.i64 = AV_DOVI_COMPRESSION_EXTENDED}, .flags = FLAGS, .unit = "compression" },
+    { "single_layer",   "Rewrite profile 7 as profile 8.1, without its enhancement layer", OFFSET(single_layer), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, FLAGS },
     { NULL }
 };
 
