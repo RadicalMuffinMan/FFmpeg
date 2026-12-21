@@ -27,15 +27,18 @@
 
 #include "libavutil/avassert.h"
 #include "libavutil/common.h"
+#include "libavutil/dovi_meta.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/pixfmt.h"
+#include "libavutil/time.h"
 #include "libavutil/internal.h"
 
 #include "avcodec.h"
 #include "codec_internal.h"
 #include "decode.h"
+#include "dovi_rpu.h"
 #include "h264_parse.h"
 #include "h264_ps.h"
 #include "hevc/parse.h"
@@ -60,7 +63,109 @@ typedef struct MediaCodecContext {
     int use_ndk_codec;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
+    int dolby_vision;
+
+    /* With the plain decoder, the Dolby Vision data of each picture is read
+     * from its packet and handed back on the frame with the same time. */
+    int dolby_vision_data;
+    DOVIContext dovi;
+    struct {
+        int64_t pts;
+        AVBufferRef *metadata;
+    } rpus[32];
+    int nb_rpus;
 } MediaCodecContext;
+
+static void drop_rpus(MediaCodecContext *s)
+{
+    for (int i = 0; i < s->nb_rpus; i++)
+        av_buffer_unref(&s->rpus[i].metadata);
+    s->nb_rpus = 0;
+}
+
+static void read_rpu(AVCodecContext *avctx, MediaCodecContext *s, const AVPacket *pkt)
+{
+    const uint8_t *end = pkt->data + pkt->size;
+    const uint8_t *nal = NULL;
+    AVDOVIMetadata *dovi;
+    AVBufferRef *buf;
+    uint8_t *rbsp;
+    int size = 0, len = 0, zeros = 0;
+
+    if (pkt->pts == AV_NOPTS_VALUE)
+        return;
+    /* The packets are Annex B by now, and the RPU is a NAL unit of type 62. */
+    for (const uint8_t *q = pkt->data; q + 3 <= end; q++) {
+        if (q[0] || q[1] || q[2] != 1)
+            continue;
+        if (nal) {
+            size = q - nal;
+            break;
+        }
+        if (q + 3 < end && ((q[3] >> 1) & 0x3f) == 62)
+            nal = q + 3;
+        q += 2;
+    }
+    if (!nal)
+        return;
+    if (!size)
+        size = end - nal;
+    while (size && !nal[size - 1])
+        size--;
+
+    rbsp = av_malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!rbsp)
+        return;
+    for (int i = 0; i < size; i++) {
+        if (zeros >= 2 && nal[i] == 3) {
+            zeros = 0;
+            continue;
+        }
+        zeros = nal[i] ? 0 : zeros + 1;
+        rbsp[len++] = nal[i];
+    }
+    memset(rbsp + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+    if (len > 2 && ff_dovi_rpu_parse(&s->dovi, rbsp + 2, len - 2, avctx->err_recognition) >= 0 &&
+        (len = ff_dovi_get_metadata(&s->dovi, &dovi)) > 0) {
+        buf = av_buffer_create((uint8_t *)dovi, len, NULL, NULL, 0);
+        if (!buf) {
+            av_free(dovi);
+        } else {
+            if (s->nb_rpus == FF_ARRAY_ELEMS(s->rpus)) {
+                av_buffer_unref(&s->rpus[0].metadata);
+                s->nb_rpus--;
+                memmove(s->rpus, s->rpus + 1, s->nb_rpus * sizeof(*s->rpus));
+            }
+            s->rpus[s->nb_rpus].pts = pkt->pts;
+            s->rpus[s->nb_rpus++].metadata = buf;
+        }
+    }
+    av_free(rbsp);
+}
+
+static void attach_rpu(MediaCodecContext *s, AVFrame *frame)
+{
+    int kept = 0, attached = 0;
+
+    if (frame->pts == AV_NOPTS_VALUE)
+        return;
+    for (int i = 0; i < s->nb_rpus; i++) {
+        /* The decoder's microseconds can round the time by a tick. */
+        if (!attached && FFABS(s->rpus[i].pts - frame->pts) <= 1) {
+            if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_METADATA,
+                                                 s->rpus[i].metadata))
+                av_buffer_unref(&s->rpus[i].metadata);
+            attached = 1;
+        } else if (s->rpus[i].pts < frame->pts) {
+            /* Pictures come out in time order, so this one was dropped. */
+            av_buffer_unref(&s->rpus[i].metadata);
+        } else {
+            s->rpus[kept++] = s->rpus[i];
+        }
+    }
+    s->nb_rpus = kept;
+}
 
 static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
 {
@@ -70,6 +175,8 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
     s->ctx = NULL;
 
     av_packet_unref(&s->buffered_pkt);
+    drop_rpus(s);
+    ff_dovi_ctx_unref(&s->dovi);
 
     return 0;
 }
@@ -431,6 +538,39 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
         av_assert0(0);
     }
 
+    if (s->dolby_vision) {
+        const AVPacketSideData *sd = av_packet_side_data_get(avctx->coded_side_data,
+                                                             avctx->nb_coded_side_data,
+                                                             AV_PKT_DATA_DOVI_CONF);
+        if (!sd) {
+            ret = AVERROR(EINVAL);
+            goto done;
+        }
+        codec_mime = "video/dolby-vision";
+        // MediaCodecInfo.CodecProfileLevel gives each Dolby Vision profile a bit.
+        ff_AMediaFormat_setInt32(format, "profile",
+            1 << ((const AVDOVIDecoderConfigurationRecord *)sd->data)->dv_profile);
+    }
+
+    if (s->dolby_vision_data) {
+        const AVPacketSideData *sd = av_packet_side_data_get(avctx->coded_side_data,
+                                                             avctx->nb_coded_side_data,
+                                                             AV_PKT_DATA_DOVI_CONF);
+        /* In memory the mapping needs every bit of the ten-bit picture, and
+         * decoders only hand back P010 from Android 13. A picture drawn on a
+         * surface stays the way the decoder made it. */
+        if (avctx->codec_id != AV_CODEC_ID_HEVC || s->dolby_vision ||
+            !sd || sd->size < sizeof(s->dovi.cfg) ||
+            (!avctx->hw_device_ctx && ff_Build_SDK_INT(avctx) < 33)) {
+            ret = AVERROR(ENOSYS);
+            goto done;
+        }
+        s->dovi.logctx = avctx;
+        s->dovi.cfg = *(const AVDOVIDecoderConfigurationRecord *)sd->data;
+        if (!avctx->hw_device_ctx)
+            ff_AMediaFormat_setInt32(format, "color-format", 0x36);
+    }
+
     ff_AMediaFormat_setString(format, "mime", codec_mime);
 
     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
@@ -488,11 +628,14 @@ done:
     return ret;
 }
 
-static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+#define STALLED_TIMEOUT_US 2000000
+
+static int receive_frame(AVCodecContext *avctx, AVFrame *frame)
 {
     MediaCodecContext *s = avctx->priv_data;
     int ret;
     ssize_t index;
+    int64_t stalled_at = 0;
 
     /* In delay_flush mode, wait until the user has released or rendered
        all retained frames. */
@@ -521,8 +664,15 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
                  * return EAGAIN, which violate the design.
                  */
                 if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
-                    ret == AVERROR(EAGAIN))
+                    ret == AVERROR(EAGAIN)) {
+                    /* A decoder whose surface is gone can stay this way for
+                     * good without ever reporting an error. */
+                    if (!stalled_at)
+                        stalled_at = av_gettime_relative();
+                    else if (av_gettime_relative() - stalled_at > STALLED_TIMEOUT_US)
+                        return AVERROR_EXTERNAL;
                     continue;
+                }
                 return ret;
             }
             s->ctx->current_input_buffer = index;
@@ -566,9 +716,21 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
         } else if (ret < 0) {
             return ret;
         }
+        if (s->dolby_vision_data)
+            read_rpu(avctx, s, &s->buffered_pkt);
     }
 
     return AVERROR(EAGAIN);
+}
+
+static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+{
+    MediaCodecContext *s = avctx->priv_data;
+    int ret = receive_frame(avctx, frame);
+
+    if (ret >= 0 && s->dolby_vision_data)
+        attach_rpu(s, frame);
+    return ret;
 }
 
 static void mediacodec_decode_flush(AVCodecContext *avctx)
@@ -576,6 +738,8 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
     MediaCodecContext *s = avctx->priv_data;
 
     av_packet_unref(&s->buffered_pkt);
+    drop_rpus(s);
+    ff_dovi_ctx_flush(&s->dovi);
 
     ff_mediacodec_dec_flush(avctx, s->ctx);
 }
@@ -602,6 +766,10 @@ static const AVOption ff_mediacodec_vdec_options[] = {
                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
             OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
+    { "dolby_vision", "Use the Dolby Vision decoder for a stream that carries its configuration",
+            OFFSET(dolby_vision), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+    { "dolby_vision_data", "Hand back the Dolby Vision data of each picture, with a picture in memory in P010",
+            OFFSET(dolby_vision_data), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
     { NULL }
 };
 

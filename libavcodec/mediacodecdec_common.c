@@ -192,6 +192,7 @@ enum {
     COLOR_FormatYUV420Planar                              = 0x13,
     COLOR_FormatYUV420SemiPlanar                          = 0x15,
     COLOR_FormatYCbYCr                                    = 0x19,
+    COLOR_FormatYUVP010                                   = 0x36,
     COLOR_FormatAndroidOpaque                             = 0x7F000789,
     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
@@ -209,6 +210,7 @@ static const struct {
 
     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
+    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010    },
     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
@@ -492,6 +494,7 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
     case COLOR_FormatYUV420SemiPlanar:
     case COLOR_QCOM_FormatYUV420SemiPlanar:
     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+    case COLOR_FormatYUVP010:
         ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(avctx, s, data, size, info, frame);
         break;
     case COLOR_TI_FormatYUV420PackedSemiPlanar:
@@ -596,6 +599,9 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
         ret = AVERROR(EINVAL);
         goto fail;
     }
+    /* A stride counted in samples is half the bytes of a P010 row. */
+    if (avctx->pix_fmt == AV_PIX_FMT_P010 && s->stride < s->width * 2)
+        s->stride *= 2;
 
     /* Until the codec signals a format change, the output format is the one
      * set up by configure(), before the codec has seen any input. Its crop
@@ -783,6 +789,8 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
     }
 
     profile = ff_AMediaCodecProfile_getProfileFromAVCodecContext(avctx);
+    // A format that names its profile asks for a decoder of another type than the codec's own.
+    ff_AMediaFormat_getInt32(format, "profile", &profile);
     if (profile < 0) {
         av_log(avctx, AV_LOG_WARNING, "Unsupported or unknown profile\n");
     }

@@ -137,6 +137,8 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
 {
     int i;
     uint8_t *src = NULL;
+    /* P010 holds each sample in two bytes. */
+    int bytes = frame->format == AV_PIX_FMT_P010 ? 2 : 1;
 
     for (i = 0; i < 2; i++) {
         int height;
@@ -146,13 +148,13 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
             height = avctx->height;
 
             src += s->crop_top * s->stride;
-            src += s->crop_left;
+            src += s->crop_left * bytes;
         } else if (i == 1) {
             height = avctx->height / 2;
 
             src += s->slice_height * s->stride;
             src += s->crop_top * s->stride;
-            src += s->crop_left;
+            src += s->crop_left * bytes;
         }
 
         if (frame->linesize[i] == s->stride) {
@@ -162,9 +164,9 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
             uint8_t *dst = frame->data[i];
 
             if (i == 0) {
-                width = avctx->width;
+                width = avctx->width * bytes;
             } else if (i == 1) {
-                width = FFMIN(frame->linesize[i], FFALIGN(avctx->width, 2));
+                width = FFMIN(frame->linesize[i], FFALIGN(avctx->width, 2) * bytes);
             }
 
             for (j = 0; j < height; j++) {
