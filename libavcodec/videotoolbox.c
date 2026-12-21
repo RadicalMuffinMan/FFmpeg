@@ -24,6 +24,7 @@
 #include "config_components.h"
 #include "videotoolbox.h"
 #include "libavutil/attributes.h"
+#include "libavutil/dovi_meta.h"
 #include "libavutil/hwcontext_videotoolbox.h"
 #include "libavutil/mem.h"
 #include "vt_internal.h"
@@ -134,7 +135,9 @@ static int videotoolbox_postproc_frame(void *avctx, AVFrame *frame)
     frame->crop_top = 0;
     frame->crop_bottom = 0;
 
-    if ((ret = av_vt_pixbuf_set_attachments(avctx, ref->pixbuf, frame)) < 0)
+    // A Dolby Vision picture keeps the colors VideoToolbox gave it.
+    if (!(((AVCodecContext *)avctx)->hwaccel_flags & AV_HWACCEL_FLAG_DOLBY_VISION) &&
+        (ret = av_vt_pixbuf_set_attachments(avctx, ref->pixbuf, frame)) < 0)
         return ret;
 
     frame->data[3] = (uint8_t*)ref->pixbuf;
@@ -833,6 +836,45 @@ static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
     return buffer_attributes;
 }
 
+// The stream's Dolby Vision configuration when the caller asked for Dolby
+// Vision and the profile is one VideoToolbox decodes, 5 or 8.
+static const AVDOVIDecoderConfigurationRecord *videotoolbox_dovi(AVCodecContext *avctx)
+{
+    const AVPacketSideData *sd;
+    const AVDOVIDecoderConfigurationRecord *dovi;
+
+    if (avctx->codec_id != AV_CODEC_ID_HEVC ||
+        !(avctx->hwaccel_flags & AV_HWACCEL_FLAG_DOLBY_VISION))
+        return NULL;
+    sd = av_packet_side_data_get(avctx->coded_side_data, avctx->nb_coded_side_data,
+                                 AV_PKT_DATA_DOVI_CONF);
+    if (!sd)
+        return NULL;
+    dovi = (const AVDOVIDecoderConfigurationRecord *)sd->data;
+    return dovi->dv_profile == 5 || dovi->dv_profile == 8 ? dovi : NULL;
+}
+
+// The dvcC or dvvC atom, laid out as ff_isom_put_dvcc_dvvc writes it.
+static void videotoolbox_dovi_atom(CFMutableDictionaryRef atoms,
+                                   const AVDOVIDecoderConfigurationRecord *dovi)
+{
+    uint8_t record[24] = { 0 };
+    CFDataRef data;
+
+    record[0] = dovi->dv_version_major;
+    record[1] = dovi->dv_version_minor;
+    record[2] = (dovi->dv_profile & 0x7f) << 1 | (dovi->dv_level & 0x3f) >> 5;
+    record[3] = (dovi->dv_level & 0x1f) << 3 | !!dovi->rpu_present_flag << 2 |
+                !!dovi->el_present_flag << 1 | !!dovi->bl_present_flag;
+    record[4] = (dovi->dv_bl_signal_compatibility_id & 0x0f) << 4 |
+                (dovi->dv_md_compression & 0x03) << 2;
+    data = CFDataCreate(kCFAllocatorDefault, record, sizeof(record));
+    if (!data)
+        return;
+    CFDictionarySetValue(atoms, dovi->dv_profile > 7 ? CFSTR("dvvC") : CFSTR("dvcC"), data);
+    CFRelease(data);
+}
+
 static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec_type,
                                                           AVCodecContext *avctx)
 {
@@ -870,10 +912,13 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
         if (data)
             CFDictionarySetValue(avc_info, CFSTR("avcC"), data);
         break;
+    case kCMVideoCodecType_DolbyVisionHEVC :
     case kCMVideoCodecType_HEVC :
         data = ff_videotoolbox_hvcc_extradata_create(avctx);
         if (data)
             CFDictionarySetValue(avc_info, CFSTR("hvcC"), data);
+        if (codec_type == kCMVideoCodecType_DolbyVisionHEVC)
+            videotoolbox_dovi_atom(avc_info, videotoolbox_dovi(avctx));
         break;
 #if CONFIG_VP9_VIDEOTOOLBOX_HWACCEL
     case kCMVideoCodecType_VP9 :
@@ -925,7 +970,8 @@ static int videotoolbox_start(AVCodecContext *avctx)
         videotoolbox->cm_codec_type = kCMVideoCodecType_H264;
         break;
     case AV_CODEC_ID_HEVC :
-        videotoolbox->cm_codec_type = kCMVideoCodecType_HEVC;
+        videotoolbox->cm_codec_type = videotoolbox_dovi(avctx) ? kCMVideoCodecType_DolbyVisionHEVC
+                                                               : kCMVideoCodecType_HEVC;
         break;
     case AV_CODEC_ID_MPEG1VIDEO :
         videotoolbox->cm_codec_type = kCMVideoCodecType_MPEG1Video;

@@ -2051,6 +2051,12 @@ typedef struct AVHWAccel {
 #define AV_HWACCEL_FLAG_UNSAFE_OUTPUT (1 << 3)
 
 /**
+ * Have VideoToolbox decode HEVC Dolby Vision profiles 5 and 8 as Dolby Vision,
+ * so its pictures carry the metadata the system's video layers show it from.
+ */
+#define AV_HWACCEL_FLAG_DOLBY_VISION (1 << 4)
+
+/**
  * @}
  */
 

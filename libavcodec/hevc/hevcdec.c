@@ -3818,7 +3818,9 @@ static int decode_nal_unit(HEVCContext *s, unsigned nal_idx)
          s->nal_unit_type == HEVC_NAL_SPS ||
          s->nal_unit_type == HEVC_NAL_PPS ||
          s->nal_unit_type == HEVC_NAL_SEI_PREFIX ||
-         s->nal_unit_type == HEVC_NAL_SEI_SUFFIX)) {
+         s->nal_unit_type == HEVC_NAL_SEI_SUFFIX ||
+         (s->nal_unit_type == HEVC_NAL_UNSPEC62 &&
+          (s->avctx->hwaccel_flags & AV_HWACCEL_FLAG_DOLBY_VISION)))) {
         ret = FF_HW_CALL(s->avctx, decode_params,
                          nal->type, nal->raw_data, nal->raw_size);
         if (ret < 0)
