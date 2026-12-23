@@ -576,6 +576,17 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
         ff_AMediaFormat_setInt32(format, "width", avctx->width);
         ff_AMediaFormat_setInt32(format, "height", avctx->height);
+
+        /* The decoder takes a stream that names no colors for SDR. */
+        ret = ff_AMediaFormatColorRange_from_AVColorRange(avctx->color_range);
+        if (ret != COLOR_RANGE_UNSPECIFIED)
+            ff_AMediaFormat_setInt32(format, "color-range", ret);
+        ret = ff_AMediaFormatColorStandard_from_AVColorSpace(avctx->colorspace);
+        if (ret != COLOR_STANDARD_UNSPECIFIED)
+            ff_AMediaFormat_setInt32(format, "color-standard", ret);
+        ret = ff_AMediaFormatColorTransfer_from_AVColorTransfer(avctx->color_trc);
+        if (ret != COLOR_TRANSFER_UNSPECIFIED)
+            ff_AMediaFormat_setInt32(format, "color-transfer", ret);
     } else {
         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
