@@ -639,6 +639,23 @@ static void generate_ext_v2(PutBitContext *pb, const AVDOVIDmData *dm)
     put_bits(pb, pad_bits, 0);
 }
 
+/* The parser hands the static blocks over first, while a stream has them all in
+ * the order of their levels. */
+static void generate_ext_blocks(PutBitContext *pb, const AVDOVIMetadata *metadata,
+                                int skip_static,
+                                void (*generate)(PutBitContext *, const AVDOVIDmData *))
+{
+    for (int level = 1; level <= UINT8_MAX; level++) {
+        if (skip_static && ff_dovi_rpu_extension_is_static(level))
+            continue;
+        for (int i = 0; i < metadata->num_ext_blocks; i++) {
+            const AVDOVIDmData *dm = av_dovi_get_ext(metadata, i);
+            if (dm->level == level)
+                generate(pb, dm);
+        }
+    }
+}
+
 int ff_dovi_rpu_generate(DOVIContext *s, const AVDOVIMetadata *metadata,
                          int flags, uint8_t **out_rpu, int *out_size)
 {
@@ -931,22 +948,12 @@ int ff_dovi_rpu_generate(DOVIContext *s, const AVDOVIMetadata *metadata,
         /* Extension blocks */
         set_ue_golomb(pb, num_ext_blocks_v1);
         align_put_bits(pb);
-        for (int i = 0; i < metadata->num_ext_blocks; i++) {
-            const AVDOVIDmData *dm = av_dovi_get_ext(metadata, i);
-            if (dm_compression && ff_dovi_rpu_extension_is_static(dm->level))
-                continue;
-            generate_ext_v1(pb, dm);
-        }
+        generate_ext_blocks(pb, metadata, dm_compression, generate_ext_v1);
 
         if (num_ext_blocks_v2) {
             set_ue_golomb(pb, num_ext_blocks_v2);
             align_put_bits(pb);
-            for (int i = 0; i < metadata->num_ext_blocks; i++) {
-                const AVDOVIDmData *dm = av_dovi_get_ext(metadata, i);
-                if (dm_compression && ff_dovi_rpu_extension_is_static(dm->level))
-                    continue;
-                generate_ext_v2(pb, av_dovi_get_ext(metadata, i));
-            }
+            generate_ext_blocks(pb, metadata, dm_compression, generate_ext_v2);
         }
 
         if (ext) {
