@@ -997,7 +997,8 @@ int ff_dxva2_common_end_frame(AVCodecContext *avctx, AVFrame *frame,
                                                  get_surface(avctx, frame),
                                                  NULL);
 #endif
-        if (hr != E_PENDING || ++runs > 50)
+        /* On Xbox a busy decoder answers D3DERR_WASSTILLDRAWING instead. */
+        if ((hr != E_PENDING && hr != (HRESULT)0x8876021CL) || ++runs > 50)
             break;
         ff_dxva2_unlock(avctx);
         av_usleep(2000);
