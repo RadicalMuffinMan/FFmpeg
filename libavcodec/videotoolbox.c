@@ -1330,6 +1330,24 @@ static AVVideotoolboxContext *videotoolbox_alloc_context_with_pix_fmt(enum AVPix
     return ret;
 }
 
+/**
+ * VideoToolbox gives a picture the size the stream crops it to, but counts it
+ * from the top left corner, so it leaves out the wrong sides of one that is
+ * cropped there.
+ */
+static bool videotoolbox_crops_wrong(AVCodecContext *avctx)
+{
+    if (avctx->codec_id == AV_CODEC_ID_H264) {
+        const SPS *sps = ((H264Context *)avctx->priv_data)->ps.sps;
+        return sps->crop_left || sps->crop_top;
+    }
+    if (avctx->codec_id == AV_CODEC_ID_HEVC) {
+        const HEVCWindow *ow = &((HEVCContext *)avctx->priv_data)->pps->sps->output_window;
+        return ow->left_offset || ow->top_offset;
+    }
+    return false;
+}
+
 int ff_videotoolbox_common_init(AVCodecContext *avctx)
 {
     VTContext *vtctx = avctx->internal->hwaccel_priv_data;
@@ -1339,6 +1357,11 @@ int ff_videotoolbox_common_init(AVCodecContext *avctx)
     bool full_range;
 
     vtctx->logctx = avctx;
+
+    if (videotoolbox_crops_wrong(avctx)) {
+        av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox can't crop the left or top of this stream.\n");
+        return AVERROR(ENOSYS);
+    }
 
     if (!avctx->hw_frames_ctx && !avctx->hw_device_ctx &&
             avctx->hwaccel_context)
