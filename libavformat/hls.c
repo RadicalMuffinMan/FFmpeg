@@ -3119,6 +3119,26 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
     return AVERROR_EOF;
 }
 
+/* Have the times a stream reads next unwrapped to the ones nearest to ts, which
+ * is where a seek goes. */
+static void expect_timestamp(AVStream *st, int64_t ts)
+{
+    FFStream *const sti = ffstream(st);
+    int64_t half;
+
+    if (st->pts_wrap_bits >= 63)
+        return;
+    half = 1LL << (st->pts_wrap_bits - 1);
+    ts   = av_rescale_q(ts, AV_TIME_BASE_Q, st->time_base);
+    if (ts >= half) {
+        sti->pts_wrap_reference = ts - half;
+        sti->pts_wrap_behavior  = AV_PTS_WRAP_ADD_OFFSET;
+    } else {
+        sti->pts_wrap_reference = ts + half;
+        sti->pts_wrap_behavior  = AV_PTS_WRAP_SUB_OFFSET;
+    }
+}
+
 static int hls_read_seek(AVFormatContext *s, int stream_index,
                                int64_t timestamp, int flags)
 {
@@ -3227,11 +3247,8 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
         /* Reset the pos, to let the mpegts/mov demuxer know we've seeked. */
         pb->pos = 0;
         /* Flush the packet queue of the subdemuxer. */
-        if (pls->ctx) {
+        if (pls->ctx)
             ff_read_frame_flush(pls->ctx);
-            for (j = 0; j < (int)pls->ctx->nb_streams; j++)
-                ffstream(pls->ctx->streams[j])->pts_wrap_reference = AV_NOPTS_VALUE;
-        }
         if (pls->is_subtitle)
             avformat_close_input(&pls->ctx);
 
@@ -3248,6 +3265,8 @@ static int hls_read_seek(AVFormatContext *s, int stream_index,
         else
             pls->seek_timestamp = seek_timestamp;
         pls->seek_flags = flags;
+        for (j = 0; pls->ctx && j < (int)pls->ctx->nb_streams; j++)
+            expect_timestamp(pls->ctx->streams[j], pls->seek_timestamp);
 
         if (pls == seek_pls && snapped_to_segment) {
             /* The first keyframe of the target segment may have a slightly
