@@ -31,6 +31,7 @@
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/intreadwrite.h"
+#include "libavutil/mastering_display_metadata.h"
 #include "libavutil/pixfmt.h"
 #include "libavutil/time.h"
 #include "libavutil/internal.h"
@@ -414,6 +415,56 @@ static int common_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 }
 #endif
 
+/* HDR10's mastering display and light levels from the container, as Android
+ * takes them: the kind of data in one byte, then twelve 16 bit numbers. Answers
+ * 0 for data that isn't all there or can't be right. */
+static int mediacodec_hdr_static_info(const AVCodecContext *avctx, uint8_t info[25])
+{
+    const AVPacketSideData *sd = av_packet_side_data_get(avctx->coded_side_data,
+                                                         avctx->nb_coded_side_data,
+                                                         AV_PKT_DATA_MASTERING_DISPLAY_METADATA);
+    const AVMasteringDisplayMetadata *mastering;
+    const AVContentLightMetadata *light;
+    /* Zero stands for a level nobody stated. */
+    unsigned brightest = 0, average = 0;
+    double max, min;
+
+    if (!sd || sd->size < sizeof(*mastering))
+        return 0;
+    mastering = (const AVMasteringDisplayMetadata *)sd->data;
+    if (!mastering->has_primaries || !mastering->has_luminance)
+        return 0;
+    max = av_q2d(mastering->max_luminance);
+    min = av_q2d(mastering->min_luminance);
+    if (!(max >= 1 && max <= 10000 && min >= 0 && min < max))
+        return 0;
+
+    info[0] = 0;
+    /* Red, green, blue and white, each across and down in steps of 0.00002. */
+    for (int i = 0; i < 8; i++) {
+        const AVRational *point = i < 6 ? mastering->display_primaries[i / 2]
+                                        : mastering->white_point;
+        double at = av_q2d(point[i % 2]);
+        if (!(at > 0 && at < 1))
+            return 0;
+        AV_WL16(info + 1 + 2 * i, lrint(at * 50000));
+    }
+    /* The brightest in cd/m2 and the darkest in steps of 0.0001 cd/m2. */
+    AV_WL16(info + 17, lrint(max));
+    AV_WL16(info + 19, FFMIN(lrint(min * 10000), UINT16_MAX));
+
+    sd = av_packet_side_data_get(avctx->coded_side_data, avctx->nb_coded_side_data,
+                                 AV_PKT_DATA_CONTENT_LIGHT_LEVEL);
+    light = sd && sd->size >= sizeof(*light) ? (const AVContentLightMetadata *)sd->data : NULL;
+    if (light && light->MaxCLL <= 10000 && light->MaxFALL <= light->MaxCLL) {
+        brightest = light->MaxCLL;
+        average   = light->MaxFALL;
+    }
+    AV_WL16(info + 21, brightest);
+    AV_WL16(info + 23, average);
+    return 1;
+}
+
 static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
 {
     int ret;
@@ -574,6 +625,8 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     ff_AMediaFormat_setString(format, "mime", codec_mime);
 
     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+        uint8_t hdr_static_info[25];
+
         ff_AMediaFormat_setInt32(format, "width", avctx->width);
         ff_AMediaFormat_setInt32(format, "height", avctx->height);
 
@@ -587,6 +640,13 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
         ret = ff_AMediaFormatColorTransfer_from_AVColorTransfer(avctx->color_trc);
         if (ret != COLOR_TRANSFER_UNSPECIFIED)
             ff_AMediaFormat_setInt32(format, "color-transfer", ret);
+        /* The decoder reads this from the stream, which doesn't help a film
+         * that keeps it in the container alone. The Dolby Vision decoder has
+         * its own for every picture. */
+        if (avctx->color_trc == AVCOL_TRC_SMPTE2084 && !s->dolby_vision &&
+            mediacodec_hdr_static_info(avctx, hdr_static_info))
+            ff_AMediaFormat_setBuffer(format, "hdr-static-info",
+                                      hdr_static_info, sizeof(hdr_static_info));
     } else {
         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
