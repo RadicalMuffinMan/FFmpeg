@@ -590,6 +590,53 @@ static void update_timestamps(AVFormatContext *s, AVStream *st, AVPacket *pkt)
 }
 
 /**
+ * What a queued packet takes besides its payload, rounded up: its entry in the
+ * list, its buffer, and what the allocator adds to each.
+ */
+#define PACKET_OVERHEAD 512
+
+/**
+ * The most that the parts of one packet may take while they wait.
+ */
+#define MAX_PARSE_QUEUE_SIZE (64 << 20)
+
+/**
+ * What a packet takes while it is queued. Limits on queued packets go by this,
+ * as the payload alone says little about a file of tiny packets.
+ */
+static int64_t queued_size(const AVPacket *pkt)
+{
+    int64_t size = (int64_t)pkt->size + PACKET_OVERHEAD;
+
+    for (int i = 0; i < pkt->side_data_elems; i++)
+        size += pkt->side_data[i].size;
+
+    return size;
+}
+
+/**
+ * Queue a packet. Demuxers that don't know the size of a packet ahead hand it
+ * on in a large buffer, so it gets one that fits first.
+ */
+static int queue_packet(PacketList *list, AVPacket *pkt)
+{
+    if (pkt->buf && pkt->buf->size / 2 > pkt->size + AV_INPUT_BUFFER_PADDING_SIZE) {
+        AVBufferRef *buf = pkt->buf;
+        int ret;
+
+        pkt->buf = NULL;
+        ret = av_packet_make_refcounted(pkt);
+        if (ret < 0) {
+            pkt->buf = buf;
+            return ret;
+        }
+        av_buffer_unref(&buf);
+    }
+
+    return ff_packet_list_put(list, pkt, NULL, 0);
+}
+
+/**
  * Handle a new packet and either return it directly if possible and
  * allow_passthrough is true or queue the packet (or drop the packet
  * if corrupt).
@@ -626,14 +673,14 @@ static int handle_new_packet(AVFormatContext *s, AVPacket *pkt, int allow_passth
     if (sti->request_probe <= 0 && allow_passthrough && !fci->raw_packet_buffer.head)
         return 0;
 
-    err = ff_packet_list_put(&fci->raw_packet_buffer, pkt, NULL, 0);
+    err = queue_packet(&fci->raw_packet_buffer, pkt);
     if (err < 0) {
         av_packet_unref(pkt);
         return err;
     }
 
     pkt = &fci->raw_packet_buffer.tail->pkt;
-    fci->raw_packet_buffer_size += pkt->size;
+    fci->raw_packet_buffer_size += queued_size(pkt);
 
     err = probe_codec(s, st, pkt);
     if (err < 0)
@@ -674,7 +721,7 @@ FF_ENABLE_DEPRECATION_WARNINGS
                     return err;
             if (ffstream(st)->request_probe <= 0) {
                 ff_packet_list_get(&fci->raw_packet_buffer, pkt);
-                fci->raw_packet_buffer_size -= pkt->size;
+                fci->raw_packet_buffer_size -= queued_size(pkt);
                 return 0;
             }
         }
@@ -1211,6 +1258,7 @@ static int parse_packet(AVFormatContext *s, AVPacket *pkt,
     uint8_t *extradata = sti->avctx->extradata;
     int extradata_size = sti->avctx->extradata_size;
     int size = pkt->size;
+    int64_t queued = 0;
     int ret = 0, got_output = flush, pkt_side_data_consumed = 0;
 
     if (!size && !flush && sti->parser->flags & PARSER_FLAG_COMPLETE_FRAMES) {
@@ -1236,7 +1284,7 @@ static int parse_packet(AVFormatContext *s, AVPacket *pkt,
         sti->avctx->extradata_size = sd->size;
     }
 
-    while (size > 0 || (flush && got_output)) {
+    while ((size > 0 && queued < MAX_PARSE_QUEUE_SIZE) || (flush && got_output)) {
         int64_t next_pts = pkt->pts;
         int64_t next_dts = pkt->dts;
         int len;
@@ -1327,11 +1375,16 @@ static int parse_packet(AVFormatContext *s, AVPacket *pkt,
 
         compute_pkt_fields(s, st, sti->parser, out_pkt, next_dts, next_pts);
 
+        queued += queued_size(out_pkt);
         ret = ff_packet_list_put(&fci->parse_queue,
                                      out_pkt, NULL, 0);
         if (ret < 0)
             goto fail;
     }
+
+    if (size > 0)
+        av_log(s, AV_LOG_WARNING, "A packet of stream %d has too many parts, "
+               "the rest is dropped\n", st->index);
 
     /* end of the stream => close and free the parser */
     if (flush) {
@@ -2841,8 +2894,7 @@ int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
         }
 
         if (!(ic->flags & AVFMT_FLAG_NOBUFFER)) {
-            ret = ff_packet_list_put(&si->packet_buffer,
-                                         pkt1, NULL, 0);
+            ret = queue_packet(&si->packet_buffer, pkt1);
             if (ret < 0)
                 goto unref_then_goto_end;
 
@@ -2854,7 +2906,7 @@ int avformat_find_stream_info(AVFormatContext *ic, AVDictionary **options)
         st  = ic->streams[pkt->stream_index];
         sti = ffstream(st);
         if (!(st->disposition & AV_DISPOSITION_ATTACHED_PIC))
-            read_size += pkt->size;
+            read_size += queued_size(pkt);
 
         avctx = sti->avctx;
         if (!sti->avctx_inited) {

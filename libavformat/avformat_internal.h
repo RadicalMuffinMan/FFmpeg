@@ -75,9 +75,9 @@ typedef struct FormatContextInternal {
             PacketList raw_packet_buffer;
 
             /**
-             * Sum of the size of packets in raw_packet_buffer, in bytes.
+             * What the packets in raw_packet_buffer take together, in bytes.
              */
-            int raw_packet_buffer_size;
+            int64_t raw_packet_buffer_size;
 
             /**
              * Packets split by the parser get queued here.
