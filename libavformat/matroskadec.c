@@ -4287,6 +4287,11 @@ fail:
     return res;
 }
 
+/* The most that the laces of one Block may take together. Each lace is unpacked
+ * by itself and gets its own copy of the BlockAdditions, so a small Block can
+ * ask for a lot. */
+#define MAX_BLOCK_QUEUE_SIZE (64 << 20)
+
 static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf, uint8_t *data,
                                 int size, int64_t pos, uint64_t cluster_time,
                                 uint64_t block_duration, int is_keyframe,
@@ -4301,6 +4306,7 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
     int16_t block_time;
     uint32_t lace_size[256];
     int n, flags, laces = 0;
+    int64_t queued = 0;
     uint64_t num;
     int trust_default_duration;
 
@@ -4395,6 +4401,12 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
         uint8_t *out_data = data;
         int      out_size = lace_size[n];
 
+        if (queued > MAX_BLOCK_QUEUE_SIZE) {
+            av_log(matroska->ctx, AV_LOG_ERROR,
+                   "A Block has too much in its laces, the rest is dropped\n");
+            return AVERROR_INVALIDDATA;
+        }
+
         if (track->needs_decoding) {
             res = matroska_decode_buffer(&out_data, &out_size, track);
             if (res < 0)
@@ -4405,6 +4417,10 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
             av_assert1(out_data != data);
             buf = NULL;
         }
+
+        queued += out_size;
+        for (int i = 0; i < nb_blockmore; i++)
+            queued += blockmore[i].additional.size;
 
         if (track->audio.buf) {
             res = matroska_parse_rm_audio(matroska, track, st,
