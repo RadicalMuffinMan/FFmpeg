@@ -35,6 +35,7 @@
 
 #include "avcodec.h"
 #include "decode.h"
+#include "jni.h"
 
 #include "mediacodec.h"
 #include "mediacodec_surface.h"
@@ -806,6 +807,14 @@ static int mediacodec_dec_get_video_codec(AVCodecContext *avctx, MediaCodecDecCo
         // mediacodec can be used without JVM.
         if (!s->use_ndk_codec) {
             return AVERROR_EXTERNAL;
+        }
+        // With a JVM it also fails when the device only has a software decoder
+        // for the type, which asking by type would open.
+        if (av_jni_get_java_vm(avctx)) {
+            char *name = ff_AMediaCodecList_getCodecNameByType(mime, -1, 0, avctx);
+            if (!name)
+                return AVERROR_EXTERNAL;
+            av_free(name);
         }
     } else {
         av_log(avctx, AV_LOG_DEBUG, "Found decoder %s\n", s->codec_name);
