@@ -1475,6 +1475,21 @@ static int ni_prepare_read(AVFormatContext *s)
     return 0;
 }
 
+/* DivX subtitles are only numbered. When one shows is written in front of its
+ * picture, as [00:00:39.831-00:00:42.322]. */
+static int64_t get_xsub_time(const AVPacket *pkt, AVRational time_base,
+                             int64_t number)
+{
+    unsigned h, m, s, ms;
+
+    if (pkt->size < 27 ||
+        sscanf(pkt->data, "[%2u:%2u:%2u.%3u-", &h, &m, &s, &ms) != 4)
+        return number;
+    /* The decoder can't take a packet that comes after its picture shows. */
+    return av_rescale_q_rnd(((h * 60 + m) * 60 + s) * 1000LL + ms,
+                            (AVRational){ 1, 1000 }, time_base, AV_ROUND_DOWN);
+}
+
 static int avi_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     AVIContext *avi = s->priv_data;
@@ -1555,6 +1570,8 @@ resync:
 //                pkt->dts += ast->start;
             if (ast->sample_size)
                 pkt->dts /= ast->sample_size;
+            if (st->codecpar->codec_id == AV_CODEC_ID_XSUB)
+                pkt->dts = get_xsub_time(pkt, st->time_base, pkt->dts);
             pkt->stream_index = avi->stream_index;
 
             if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && sti->index_entries) {
@@ -1601,7 +1618,8 @@ resync:
         }
         ast->seek_pos= 0;
 
-        if (!avi->non_interleaved && sti->nb_index_entries > 1 && avi->index_loaded > 1) {
+        if (!avi->non_interleaved && sti->nb_index_entries > 1 && avi->index_loaded > 1 &&
+            st->codecpar->codec_id != AV_CODEC_ID_XSUB) {
             int64_t dts= av_rescale_q(pkt->dts, st->time_base, AV_TIME_BASE_Q);
 
             if (avi->dts_max < dts) {
@@ -1729,6 +1747,8 @@ static int check_stream_max_drift(AVFormatContext *s)
             AVIStream *ast = st->priv_data;
             FFStream *const sti = ffstream(st);
             int n = sti->nb_index_entries;
+            if (st->codecpar->codec_id == AV_CODEC_ID_XSUB)
+                continue;
             while (idx[i] < n && sti->index_entries[idx[i]].pos < pos)
                 idx[i]++;
             if (idx[i] < n) {
@@ -1781,7 +1801,7 @@ static int guess_ni_flag(AVFormatContext *s)
         int n = sti->nb_index_entries;
         unsigned int size;
 
-        if (n <= 0)
+        if (n <= 0 || st->codecpar->codec_id == AV_CODEC_ID_XSUB)
             continue;
 
         if (n >= 2) {
@@ -1953,7 +1973,8 @@ static int avi_read_seek(AVFormatContext *s, int stream_index,
             continue;
         }
 
-        if (sti2->nb_index_entries <= 0)
+        if (sti2->nb_index_entries <= 0 ||
+            st2->codecpar->codec_id == AV_CODEC_ID_XSUB)
             continue;
 
 //        av_assert1(st2->codecpar->block_align);
