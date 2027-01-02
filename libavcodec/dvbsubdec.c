@@ -1163,6 +1163,7 @@ static int dvbsub_parse_region_segment(AVCodecContext *avctx,
     DVBSubRegion *region;
     DVBSubObject *object;
     DVBSubObjectDisplay *display;
+    int64_t pixels = 0;
     int fill;
     int ret;
 
@@ -1197,6 +1198,13 @@ static int dvbsub_parse_region_segment(AVCodecContext *avctx,
     if (ret >= 0 && region->width * region->height > 320 * 1024 * 8 / 2) {
         ret = AVERROR_INVALIDDATA;
         av_log(avctx, AV_LOG_ERROR, "Pixel buffer memory constraint violated\n");
+    }
+    for (const DVBSubRegion *other = ctx->region_list; other; other = other->next)
+        if (other != region)
+            pixels += other->buf_size;
+    if (ret >= 0 && pixels + region->width * region->height > avctx->max_pixels) {
+        ret = AVERROR_INVALIDDATA;
+        av_log(avctx, AV_LOG_ERROR, "Regions are too large together\n");
     }
     if (ret < 0) {
         region->width= region->height= 0;
