@@ -4051,6 +4051,20 @@ static int matroska_parse_block_additional(MatroskaDemuxContext *matroska,
     if (mapping && mapping->type)
         id = mapping->type;
 
+    if (track->stream->codecpar->codec_id == AV_CODEC_ID_WEBVTT && id == 1) {
+        // The first line has the settings, the cue's identifier comes after it.
+        int len = 0;
+        while (len < size && data[len] != '\r' && data[len] != '\n')
+            len++;
+        if (!len)
+            return 0;
+        side_data = av_packet_new_side_data(pkt, AV_PKT_DATA_WEBVTT_SETTINGS, len);
+        if (!side_data)
+            return AVERROR(ENOMEM);
+        memcpy(side_data, data, len);
+        return 0;
+    }
+
     switch (id) {
     case MATROSKA_BLOCK_ADD_ID_TYPE_ITU_T_T35: {
         GetByteContext bc;
@@ -4430,7 +4444,7 @@ static int matroska_parse_block(MatroskaDemuxContext *matroska, AVBufferRef *buf
                 av_free(out_data);
             if (res)
                 return res;
-        } else if (st->codecpar->codec_id == AV_CODEC_ID_WEBVTT) {
+        } else if (av_strstart(track->codec_id, "D_WEBVTT/", NULL)) {
             res = matroska_parse_webvtt(matroska, track, st,
                                         out_data, out_size,
                                         timecode, lace_duration,
